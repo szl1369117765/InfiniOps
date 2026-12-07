@@ -2,6 +2,7 @@
 #define INFINI_OPS_HYGON_DEEPSEEK_V4_STORE_SWA_H_
 
 #include "native/cuda/hygon/profiling.h"
+#include "native/cuda/hygon/cache_write_audit.h"
 #include <cmath>
 #include <stdexcept>
 
@@ -24,7 +25,11 @@ static __global__ void Store(const __nv_bfloat16* key, const float* weights,
                              const Position* positions, const float* frequencies,
                              const int32_t* slots, float epsilon, uint8_t* pages,
                              size_t rows, size_t num_positions, size_t page_count,
-                             size_t page_stride) {
+                             size_t page_stride
+#if defined(INFINI_OPS_ENABLE_HYGON_CACHE_WRITE_AUDIT)
+                      , unsigned long long* audit
+#endif
+                      ) {
   using Convert = Caster<Device::Type::kHygon>;
   __shared__ float partial[8];
   const unsigned lane = threadIdx.x;
@@ -33,7 +38,12 @@ static __global__ void Store(const __nv_bfloat16* key, const float* weights,
     const auto slot = slots[row];
     const auto position = positions[row];
     if (slot < 0 || size_t(slot) / kPageTokens >= page_count ||
-        position < 0 || size_t(position) >= num_positions) continue;
+        position < 0 || size_t(position) >= num_positions) {
+#if defined(INFINI_OPS_ENABLE_HYGON_CACHE_WRITE_AUDIT)
+      if (audit && lane == 0) atomicAdd(audit + 1, 1ULL);
+#endif
+      continue;
+    }
 
     const auto* input = key + row * kWidth + channel;
     const float x = Convert::template Cast<float>(input[0]);
@@ -67,6 +77,9 @@ static __global__ void Store(const __nv_bfloat16* key, const float* weights,
       if (pair == 0) scales[7] = 0;
     }
     __syncthreads();
+#if defined(INFINI_OPS_ENABLE_HYGON_CACHE_WRITE_AUDIT)
+    if (audit && lane == 0) atomicAdd(audit, 1ULL);
+#endif
   }
 }
 }  // namespace v4_store_swa_detail
@@ -121,7 +134,11 @@ class Operator<DeepseekV4StoreSwa, Device::Type::kHygon> : public DeepseekV4Stor
               static_cast<const float*>(frequencies.data()),
               static_cast<const int32_t*>(slots.data()), epsilon,
               static_cast<uint8_t*>(pages.data()), rows, frequencies.size(0),
-              pages.size(0), pages.size(1));
+              pages.size(0), pages.size(1)
+#if defined(INFINI_OPS_ENABLE_HYGON_CACHE_WRITE_AUDIT)
+          , cache_write_audit::Counters(1)
+#endif
+          );
     };
     if (positions.dtype() == DataType::kInt32) launch(int32_t{});
     else launch(int64_t{});
