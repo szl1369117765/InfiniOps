@@ -1,5 +1,6 @@
 #pragma once
 
+#include "native/cuda/hygon/profiling.h"
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -137,6 +138,11 @@ class Operator<DeepseekV4StoreCompressed, Device::Type::kHygon> : public Deepsee
   void operator()(const Tensor pooled, const Tensor weight, const Tensor positions,
                   const Tensor frequencies, const Tensor slots, float epsilon,
                   int64_t page_tokens, Tensor pages) const override {
+#if defined(INFINI_OPS_ENABLE_HYGON_PROFILING)
+    hygon_profiling::OperatorScope profile(hygon_profiling::Operation::kCacheWrite,
+                                           pooled.data(), stream_, pooled.size(0));
+    profile.SetVariant(3);
+#endif
     if (!supports(pooled, weight, positions, frequencies, slots, epsilon, page_tokens, pages))
       throw std::invalid_argument("DeepSeek V4 fused compressed store inputs changed");
     const auto stream = static_cast<cudaStream_t>(stream_);

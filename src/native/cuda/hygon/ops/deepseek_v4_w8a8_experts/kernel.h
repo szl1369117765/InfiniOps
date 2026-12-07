@@ -1,6 +1,7 @@
 #ifndef INFINI_OPS_HYGON_DEEPSEEK_V4_W8A8_EXPERTS_H_
 #define INFINI_OPS_HYGON_DEEPSEEK_V4_W8A8_EXPERTS_H_
 
+#include "native/cuda/hygon/profiling.h"
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -247,6 +248,11 @@ class Operator<DeepseekV4W8a8Experts, Device::Type::kHygon>
                   const Tensor down, const Tensor down_scale, double limit,
                   const std::optional<double> routed_scale,
                   Tensor out) const override {
+#if defined(INFINI_OPS_ENABLE_HYGON_PROFILING)
+    hygon_profiling::OperatorScope profile(hygon_profiling::Operation::kLowPrecision,
+                                           x.data(), stream_, x.size(0));
+    profile.SetVariant(1);
+#endif
     if (!supports(x, weights, indices, gate_up, gate_up_scale, down, down_scale,
                   limit, routed_scale, out) ||
         workspace_bytes(x, weights, down.size(2), down.size(0), routed_scale.has_value()) != workspace_bytes_ ||
@@ -314,7 +320,7 @@ class Operator<DeepseekV4W8a8Experts, Device::Type::kHygon>
                           size_t experts, bool routed) {
     using namespace deepseek_v4_w8a8_detail;
     return x.dtype() == DataType::kBFloat16 &&
-           (x.size(0) == kGroupTokens || x.size(0) == kM12GroupTokens) &&
+           (x.size(0) == kGroupTokens || x.size(0) == 9 || x.size(0) == kM12GroupTokens) &&
            x.size(1) == kGroupHidden && inner == kGroupInner &&
            ((routed && weights.size(1) == kGroupTopK && experts == 256) ||
             (!routed && weights.size(1) == 1 && experts == 1));
@@ -385,7 +391,8 @@ class Operator<DeepseekV4W8a8Experts, Device::Type::kHygon>
     const bool shared_decode = decode_group && !routed;
     const bool legacy_grouped = packed &&
         group_shape(x, weights, inner, down.size(0), routed) &&
-        flag_enabled(m12 ? "INFINI_HYGON_MOE_M12_GROUP"
+        flag_enabled(tokens == 9 ? "INFINI_HYGON_MOE_M9_GROUP"
+                     : m12 ? "INFINI_HYGON_MOE_M12_GROUP"
                          : "INFINI_HYGON_MOE_Q4_GROUP");
     const bool grouped = (decode_group && routed) || legacy_grouped;
     auto* groups = grouped ? reinterpret_cast<Q4ExpertGroup*>(q_activated + routes * inner) : nullptr;

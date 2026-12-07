@@ -1,6 +1,7 @@
 #ifndef INFINI_OPS_HYGON_DEEPSEEK_V4_STORE_SWA_H_
 #define INFINI_OPS_HYGON_DEEPSEEK_V4_STORE_SWA_H_
 
+#include "native/cuda/hygon/profiling.h"
 #include <cmath>
 #include <stdexcept>
 
@@ -101,6 +102,11 @@ class Operator<DeepseekV4StoreSwa, Device::Type::kHygon> : public DeepseekV4Stor
   void operator()(const Tensor key, const Tensor weight, const Tensor positions,
                   const Tensor frequencies, const Tensor slots, float epsilon,
                   Tensor pages) const override {
+#if defined(INFINI_OPS_ENABLE_HYGON_PROFILING)
+    hygon_profiling::OperatorScope profile(hygon_profiling::Operation::kCacheWrite,
+                                           key.data(), stream_, key.size(0));
+    profile.SetVariant(2);
+#endif
     if (!supports(key, weight, positions, frequencies, slots, epsilon, pages))
       throw std::invalid_argument("DeepSeek V4 fused SWA store inputs changed");
     const auto rows = key.size(0);

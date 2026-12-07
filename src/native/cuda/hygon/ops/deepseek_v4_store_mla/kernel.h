@@ -1,6 +1,7 @@
 #ifndef INFINI_OPS_HYGON_DEEPSEEK_V4_STORE_MLA_H_
 #define INFINI_OPS_HYGON_DEEPSEEK_V4_STORE_MLA_H_
 
+#include "native/cuda/hygon/profiling.h"
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -94,6 +95,11 @@ class Operator<DeepseekV4StoreMla, Device::Type::kHygon> : public DeepseekV4Stor
   bool capture_safe() const override { return true; }
 
   void operator()(const Tensor kv, const Tensor slots, int64_t page_tokens, Tensor pages) const override {
+#if defined(INFINI_OPS_ENABLE_HYGON_PROFILING)
+    hygon_profiling::OperatorScope profile(hygon_profiling::Operation::kCacheWrite,
+                                           kv.data(), stream_, kv.size(0));
+    profile.SetVariant(1);
+#endif
     if (!supports(kv, slots, page_tokens, pages))
       throw std::invalid_argument("DeepSeek V4 raw MLA cache store inputs changed");
     const auto rows = kv.size(0);
