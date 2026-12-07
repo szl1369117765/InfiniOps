@@ -50,21 +50,22 @@ class Operator<Gemm, Device::Type::kHygon>
         throw std::runtime_error("launching Hygon DeepSeek V4 stable MoE gate failed");
       return;
     }
-    if (plain_projection && wide_compressor_enabled() && y.ndim() == 2 &&
-        y.size(0) >= 24 && y.size(0) <= 32 &&
-        (y.size(1) == 512 || y.size(1) == 1024 || y.size(1) == 2048) &&
-        projection_layout(a, b, y, y.size(1))) {
+    if (plain_projection && y.ndim() == 2 && y.size(0) >= 24 && y.size(0) <= 32 &&
+        wide_projection_enabled(y.size(1)) && projection_layout(a, b, y, y.size(1))) {
       using namespace hygon_stable_gate;
-      const auto kernel = y.size(1) == 512 ? project<512> :
-                          y.size(1) == 1024 ? project<1024> : project<2048>;
+      const auto columns = y.size(1);
+      const bool pair_rows = columns >= 1024;
+      const auto kernel = columns == 256 ? project<256> : columns == 512 ? project<512> :
+                          columns == 1024 ? project<1024, 2> : project<2048, 2>;
       const auto rows = y.size(0);
-      const dim3 tiles((rows + kTile - 1) / kTile, y.size(1) / kTile);
+      const auto row_tile = pair_rows ? 2 * kTile : kTile;
+      const dim3 tiles((rows + row_tile - 1) / row_tile, columns / kTile);
       kernel<<<tiles, kWave, 0, static_cast<cudaStream_t>(stream_)>>>(
           static_cast<const __nv_bfloat16*>(a.data()),
           static_cast<const __nv_bfloat16*>(b.data()),
           static_cast<float*>(y.data()), rows, alpha.value_or(alpha_));
       if (cudaGetLastError() != cudaSuccess)
-        throw std::runtime_error("launching Hygon DeepSeek V4 wide compressor projection failed");
+        throw std::runtime_error("launching Hygon DeepSeek V4 wide BF16 projection failed");
       return;
     }
     if (plain_projection && alpha.value_or(alpha_) == 1.0f && decode_plan_.run(a,b,y,stream_)) return;
@@ -84,12 +85,15 @@ class Operator<Gemm, Device::Type::kHygon>
                            : first - second < rhs_bytes;
   }
 
-  static bool wide_compressor_enabled() {
-    static const bool enabled = [] {
-      const char* mode = std::getenv("INFINIOPS_DSV4_WIDE_COMPRESSOR_GEMM");
+  static bool wide_projection_enabled(size_t columns) {
+    const auto enabled = [](const char* name) {
+      const char* mode = std::getenv(name);
       return mode && mode[0] == '1' && mode[1] == '\0';
-    }();
-    return enabled;
+    };
+    static const bool gate = enabled("INFINIOPS_DSV4_WIDE_MOE_GATE");
+    static const bool compressor = enabled("INFINIOPS_DSV4_WIDE_COMPRESSOR_GEMM");
+    return columns == 256 ? gate :
+           compressor && (columns == 512 || columns == 1024 || columns == 2048);
   }
 
   static bool projection_layout(const Tensor& a, const Tensor& b, const Tensor& y, size_t cols) {
