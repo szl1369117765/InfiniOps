@@ -22,6 +22,7 @@ static __device__ __forceinline__ Bf16Pack load_pack(const __nv_bfloat16* source
 
 // One wave owns the tile for all 4096 K positions. Tail lanes supply zero
 // inputs and join the matrix instructions before valid rows write their results.
+template <unsigned Columns = kN>
 static __global__ __launch_bounds__(kWave) void project(
     const __nv_bfloat16* input, const __nv_bfloat16* weight, float* output,
     size_t rows, float alpha) {
@@ -45,7 +46,7 @@ static __global__ __launch_bounds__(kWave) void project(
 #pragma unroll
   for (unsigned i = 0; i < 4; ++i) {
     const unsigned col = col_start + lane_group + 4 * i;
-    output[row * kN + col] = __fmul_rn(dots[i], alpha);
+    output[row * Columns + col] = __fmul_rn(dots[i], alpha);
   }
 #else
   if (row >= rows) return;
@@ -58,7 +59,7 @@ static __global__ __launch_bounds__(kWave) void project(
     for (int k = 0; k < kK; ++k) {
       dot = fmaf(__bfloat162float(input_row[k]), __bfloat162float(weight_row[k]), dot);
     }
-    output[row * kN + col] = __fmul_rn(dot, alpha);
+    output[row * Columns + col] = __fmul_rn(dot, alpha);
   }
 #endif
 }

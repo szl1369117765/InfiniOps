@@ -35,13 +35,14 @@ class Operator<Gemm, Device::Type::kHygon>
                   std::optional<int> trans_a, std::optional<int> trans_b,
                   Tensor y) const override {
     const char* mode = std::getenv("INFINIOPS_DSV4_STABLE_GATE");
-    if (mode && mode[0] == '1' && mode[1] == '\0' && !c &&
-        !trans_a.value_or(trans_a_) && !trans_b.value_or(trans_b_) &&
-        gate_layout(a, b, y)) {
+    const bool plain_projection = !c && !trans_a.value_or(trans_a_) && !trans_b.value_or(trans_b_);
+    if (mode && mode[0] == '1' && mode[1] == '\0' && plain_projection &&
+        projection_layout(a, b, y, hygon_stable_gate::kN) &&
+        y.size(0) >= 1024 && y.size(0) <= std::numeric_limits<int>::max()) {
       using namespace hygon_stable_gate;
       const auto rows = y.size(0);
       const dim3 tiles((rows + kTile - 1) / kTile, kN / kTile);
-      project<<<tiles, kWave, 0, static_cast<cudaStream_t>(stream_)>>>(
+      project<><<<tiles, kWave, 0, static_cast<cudaStream_t>(stream_)>>>(
           static_cast<const __nv_bfloat16*>(a.data()),
           static_cast<const __nv_bfloat16*>(b.data()),
           static_cast<float*>(y.data()), rows, alpha.value_or(alpha_));
@@ -49,8 +50,24 @@ class Operator<Gemm, Device::Type::kHygon>
         throw std::runtime_error("launching Hygon DeepSeek V4 stable MoE gate failed");
       return;
     }
-    if (!c && !trans_a.value_or(trans_a_) && !trans_b.value_or(trans_b_) &&
-        alpha.value_or(alpha_) == 1.0f && decode_plan_.run(a,b,y,stream_)) return;
+    if (plain_projection && wide_compressor_enabled() && y.ndim() == 2 &&
+        y.size(0) >= 24 && y.size(0) <= 32 &&
+        (y.size(1) == 512 || y.size(1) == 1024 || y.size(1) == 2048) &&
+        projection_layout(a, b, y, y.size(1))) {
+      using namespace hygon_stable_gate;
+      const auto kernel = y.size(1) == 512 ? project<512> :
+                          y.size(1) == 1024 ? project<1024> : project<2048>;
+      const auto rows = y.size(0);
+      const dim3 tiles((rows + kTile - 1) / kTile, y.size(1) / kTile);
+      kernel<<<tiles, kWave, 0, static_cast<cudaStream_t>(stream_)>>>(
+          static_cast<const __nv_bfloat16*>(a.data()),
+          static_cast<const __nv_bfloat16*>(b.data()),
+          static_cast<float*>(y.data()), rows, alpha.value_or(alpha_));
+      if (cudaGetLastError() != cudaSuccess)
+        throw std::runtime_error("launching Hygon DeepSeek V4 wide compressor projection failed");
+      return;
+    }
+    if (plain_projection && alpha.value_or(alpha_) == 1.0f && decode_plan_.run(a,b,y,stream_)) return;
     if (!c && !trans_a.value_or(trans_a_) && !trans_b.value_or(trans_b_) &&
         alpha.value_or(alpha_) == 1.0f && small_plan_.run(a,b,y,stream_)) return;
     Base::operator()(a,b,c,alpha,beta,trans_a,trans_b,y);
@@ -67,16 +84,23 @@ class Operator<Gemm, Device::Type::kHygon>
                            : first - second < rhs_bytes;
   }
 
-  static bool gate_layout(const Tensor& a, const Tensor& b, const Tensor& y) {
+  static bool wide_compressor_enabled() {
+    static const bool enabled = [] {
+      const char* mode = std::getenv("INFINIOPS_DSV4_WIDE_COMPRESSOR_GEMM");
+      return mode && mode[0] == '1' && mode[1] == '\0';
+    }();
+    return enabled;
+  }
+
+  static bool projection_layout(const Tensor& a, const Tensor& b, const Tensor& y, size_t cols) {
     if (a.ndim() != 2 || b.ndim() != 2 || y.ndim() != 2 ||
         a.dtype() != DataType::kBFloat16 || b.dtype() != DataType::kBFloat16 ||
         y.dtype() != DataType::kFloat32 || a.size(1) != hygon_stable_gate::kK ||
-        b.size(0) != hygon_stable_gate::kK || b.size(1) != hygon_stable_gate::kN ||
-        y.size(0) < 1024 || y.size(0) > std::numeric_limits<int>::max() ||
-        a.size(0) != y.size(0) || y.size(1) != hygon_stable_gate::kN ||
+        b.size(0) != hygon_stable_gate::kK || b.size(1) != cols ||
+        a.size(0) != y.size(0) || y.size(1) != cols ||
         a.stride(0) != hygon_stable_gate::kK || a.stride(1) != 1 ||
         b.stride(0) != 1 || b.stride(1) != hygon_stable_gate::kK ||
-        y.stride(0) != hygon_stable_gate::kN || y.stride(1) != 1) {
+        y.stride(0) != cols || y.stride(1) != 1) {
       return false;
     }
     const auto output_bytes = y.numel() * sizeof(float);

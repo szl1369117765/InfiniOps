@@ -26,10 +26,20 @@ struct Plan {
   Tile* tiles;
 };
 
+inline bool wide_decode_enabled(size_t tokens) {
+  static const bool enabled = [] {
+    const char* value = std::getenv("INFINIOPS_DSV4_WIDE_DECODE_EXPERTS");
+    return value && value[0] == '1' && value[1] == '\0';
+  }();
+  return enabled && tokens >= 24 && tokens <= 32;
+}
+
 inline bool supported(size_t tokens, size_t experts, size_t hidden, size_t inner,
                       size_t top_k, bool routed) {
-  return tokens >= (routed ? 256 : 128) && tokens <= 8192 &&
-         hidden == 4096 && inner == 256 &&
+  // Wide speculative verification can share expert weights across the packed
+  // request rows. This range uses the shared expert's wide-row scaling.
+  const bool prefill = tokens >= (routed ? 256 : 128) && tokens <= 8192;
+  return (wide_decode_enabled(tokens) || prefill) && hidden == 4096 && inner == 256 &&
          (routed ? experts == 256 && top_k == 6 : experts == 1 && top_k == 1);
 }
 
@@ -451,8 +461,9 @@ inline void run(cudaStream_t stream, const __nv_bfloat16* input,
   expert_wave::Quant<__nv_bfloat16><<<tokens,kThreads,0,stream>>>(
       input, q_input, input_scale, tokens, hidden);
   const auto tiles = static_cast<unsigned>(max_tiles(routes, experts));
-  // Large batches fill the GPU even with four times fewer thread blocks.
-  const bool wide = tokens >= 2048;
+  // A wide decode pack already exposes parallelism across its active experts.
+  // Use the fused gate/quantization and wider down tiles for that path as well.
+  const bool wide = tokens >= 2048 || wide_decode_enabled(tokens);
   if (wide) {
     const char* paired_gate = std::getenv("INFINIOPS_DSV4_EXPERT_PAIRED_GATE");
     const bool pair = paired_gate && paired_gate[0] == '1' && paired_gate[1] == '\0';
