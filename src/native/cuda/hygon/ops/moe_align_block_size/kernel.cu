@@ -82,6 +82,26 @@ __global__ void CountAndScanExperts(const int32_t *topk, const int32_t *map,
   for (int i = 0; i < padded; i += block_size) {
     experts[(offset+i)/block_size] = lane;
   }
+  // Decode rows fit in two waves. Use ballot ranks to preserve input
+// order and reuse the unused upper half of the scan counters.
+  if (count<=128 && num_experts==128 && block_size==16) {
+    const int e=lane<count ? MapExpertId(topk[lane],map,num_experts,map_size) : -1;
+    int rank=0;
+    if(lane<128) {
+      unsigned long long match=__ballot_sync(0xffffffffffffffffull,e>=0);
+#pragma unroll
+      for(int bit=0;bit<7;++bit) {
+          const bool flag=(e>>bit)&1;
+          unsigned long long mask=__ballot_sync(0xffffffffffffffffull,flag);
+          match &= flag?mask:~mask;
+      }
+      rank=__popcll(match & ((1ull<<(lane%64))-1));
+      if(lane<64 && e>=0 && !rank) counts[128+e]=__popcll(match);
+    }
+    __syncthreads();
+    if(e>=0) sorted[offsets[e]+rank+(lane>=64 ? counts[128+e]:0)]=lane;
+  }
+
 }
 
 __global__ void ScatterExpertPairs(const int32_t *topk, const int32_t *map,
@@ -178,6 +198,7 @@ void Operator<MoeAlignBlockSize, Device::Type::kHygon, 0>::Run(
         ids, map, sorted, static_cast<int32_t *>(experts_ids.data()),
         static_cast<int32_t *>(num_tokens_post_pad.data()), offsets, numel_, num_experts_,
         block_size_, sorted_token_ids_size_, experts_ids_size_, map_size);
+    if (numel_<=128 && num_experts_==128 && block_size_==16) return;
     ScatterExpertPairs<<<num_experts_, 64, 0, stream>>>(
         ids, map, offsets, sorted, numel_, num_experts_, map_size);
     return;

@@ -51,7 +51,8 @@ class Operator<DeepseekV4SparseMlaWithSchedule, Device::Type::kHygon>
                   extra_lengths, extra_page_size, scale, schedule, out))
       throw std::invalid_argument(
           "DeepSeek V4 scheduled FlashMLA inputs are unsupported");
-    partitions_ = v4_sparse_mla_detail::device_partitions(q);
+    partitions_ = hygon_flash_mla::partition_capacity(
+        v4_sparse_mla_detail::device_partitions(q),q.size(0),indices.size(1),extra_indices ? extra_indices->size(1) : 0);
     if (partitions_ < 1 ||
         partitions_ > hygon_flash_mla::kMaxSchedulePartitions)
       throw std::invalid_argument(

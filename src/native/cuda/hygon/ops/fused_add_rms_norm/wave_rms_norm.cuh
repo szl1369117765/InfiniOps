@@ -52,11 +52,11 @@ struct alignas(16) RmsPack {
     T values[8];
 };
 
-template <typename T, bool Weighted>
-__global__ __launch_bounds__(kHygonRmsThreads) void HygonRms4096(
+template <typename T, bool Weighted, int kWidth>
+__global__ __launch_bounds__(kHygonRmsThreads) void HygonPackedRms(
     T *__restrict__ input, T *__restrict__ residual, const T *__restrict__ weight, float epsilon) {
     using Convert = Caster<Device::Type::kHygon>;
-    constexpr int kWidth = 4096;
+    static_assert(kWidth == 4096 || kWidth == 8192);
     constexpr int kWave = 64;
     constexpr auto kMask = 0xffffffffffffffffull;
     constexpr int kPack = 8;
@@ -70,6 +70,14 @@ __global__ __launch_bounds__(kHygonRmsThreads) void HygonRms4096(
 
     // Keep the rounded residual in registers across the reduction. Each
     // thread moves aligned 16-byte packs and keeps neighboring lanes coalesced.
+    RmsPack<T> cache[kPacks];
+    if constexpr (Weighted) {
+#pragma unroll
+        for (int pack=0; pack<kPacks; ++pack) {
+            const int j = col + pack * kHygonRmsThreads * kPack;
+            __builtin_memcpy(&cache[pack], __builtin_assume_aligned(weight+j,16), sizeof(cache[pack]));
+        }
+    }
     float values[kPacks][kPack];
     float sum = 0.0f;
 #pragma unroll
@@ -94,23 +102,16 @@ __global__ __launch_bounds__(kHygonRmsThreads) void HygonRms4096(
         sum += __shfl_down_sync(kMask, sum, delta, kWave);
     }
     __shared__ float wave_sums[kWaves];
-    __shared__ float scale;
     if (lane == 0) wave_sums[wave] = sum;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f;
-        for (int i = 0; i < kWaves; ++i) total += wave_sums[i];
-        scale = rsqrtf(total / kWidth + epsilon);
-    }
-    __syncthreads();
-
+    float total = 0.0f;
+#pragma unroll
+    for (int i=0; i<kWaves; ++i) total += wave_sums[i];
+    const float scale = rsqrtf(total / kWidth + epsilon);
 #pragma unroll
     for (int pack = 0; pack < kPacks; ++pack) {
         const int element = col + pack * kHygonRmsThreads * kPack;
-        RmsPack<T> weights;
-        if constexpr (Weighted) {
-            __builtin_memcpy(&weights, __builtin_assume_aligned(weight + element, 16), sizeof(weights));
-        }
+        const RmsPack<T>& weights = cache[pack];
         RmsPack<T> result;
 #pragma unroll
         for (int i = 0; i < kPack; ++i) {

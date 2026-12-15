@@ -1,3 +1,4 @@
+#include <cuda.h>
 #include "native/cuda/hygon/ops/moe_fused_dense/kernel.h"
 
 #include "native/cuda/hygon/caster.cuh"
@@ -330,6 +331,11 @@ __global__ void expert_matrix_product(const T *__restrict__ input, const T *__re
     }
 }
 
+#include "vector09.cuh"
+#if __has_include("split09_images.h") && __has_include("experts09_images.h")
+#define INFINIOPS_Q9_MOE_AOT
+#include "experts09.cuh"
+#endif
 template <class T>
 void launch(Tensor output, const Tensor hidden, const Tensor w13, const Tensor w2,
             const Tensor weights, const Tensor ids, const Tensor sorted,
@@ -341,6 +347,34 @@ void launch(Tensor output, const Tensor hidden, const Tensor w13, const Tensor w
     auto *local_experts = reinterpret_cast<int *>(memory);
     auto *activation = reinterpret_cast<T *>(memory + align16(num_pairs * sizeof(int)));
     auto *partial = activation + num_pairs * mid;
+#ifdef INFINIOPS_Q9_MOE_AOT
+    if (tokens<=4096 && block_size==16 && topk==8 && width==4096 && mid==192 && w13.size(0)==128 &&
+        hidden.IsContiguous() && sorted.IsContiguous() && experts.IsContiguous() && weights.IsContiguous() &&
+        capacity%16==0 && ((reinterpret_cast<uintptr_t>(hidden.data())|reinterpret_cast<uintptr_t>(w13.data())|
+        reinterpret_cast<uintptr_t>(w2.data())|reinterpret_cast<uintptr_t>(sorted.data())|
+        reinterpret_cast<uintptr_t>(experts.data())|reinterpret_cast<uintptr_t>(total.data())|
+        reinterpret_cast<uintptr_t>(weights.data())|reinterpret_cast<uintptr_t>(output.data())|reinterpret_cast<uintptr_t>(activation))&15u)==0) {
+        project9<T>(hidden,w13,w2,weights,sorted,experts,total,num_pairs,
+                    std::min(num_pairs,capacity/16),activation,partial,stream);
+        sum_top8_q9<T><<<dim3(16,tokens),128,0,stream>>>(
+            partial, static_cast<T*>(output.data()));
+        check(cudaGetLastError());
+        return;
+    }
+#endif
+    if (tokens<=16 && ids.IsContiguous() && hidden.IsContiguous() && width==4096 && mid==192 && topk==8 && w13.size(0)==128 &&
+        ((reinterpret_cast<uintptr_t>(hidden.data())|reinterpret_cast<uintptr_t>(w13.data())|reinterpret_cast<uintptr_t>(w2.data()))&15u)==0) {
+        q9_gate_up<T><<<dim3(48,num_pairs),256,0,stream>>>(
+            static_cast<const T*>(hidden.data()),static_cast<const T*>(w13.data()),
+            static_cast<const int*>(ids.data()),activation);
+        q9_down<T><<<dim3(128,num_pairs),256,0,stream>>>(
+            activation,static_cast<const T*>(w2.data()),static_cast<const int*>(ids.data()),
+            static_cast<const float*>(weights.data()),partial);
+        combine_pairs<T><<<dim3((width+255)/256,tokens),256,0,stream>>>(
+            partial, topk, width, static_cast<T*>(output.data()));
+        check(cudaGetLastError());
+        return;
+    }
     const auto groups = (capacity + kPrefillRows - 1) / kPrefillRows;
 #if defined(INFINIOPS_HYGON_MMAC)
     const int64_t matrix_groups = (static_cast<int64_t>(capacity) + kMatrixTile - 1) / kMatrixTile;

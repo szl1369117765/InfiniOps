@@ -59,7 +59,7 @@ class Operator<FusedAddRmsNorm, Device::Type::kHygon>
     const auto overlap = [](uintptr_t a, size_t a_bytes, uintptr_t b, size_t b_bytes) {
       return a <= b ? b - a < a_bytes : a - b < b_bytes;
     };
-    const bool packed = dim_ == 4096 && input.IsContiguous() && residual.IsContiguous()
+    const bool packed = (dim_ == 4096 || dim_ == 8192) && input.IsContiguous() && residual.IsContiguous()
                         && ((input_address | residual_address | weight_address) & 15) == 0
                         && !overlap(input_address, input_bytes, residual_address, input_bytes)
                         && (!weight || (weight->IsContiguous()
@@ -74,12 +74,22 @@ class Operator<FusedAddRmsNorm, Device::Type::kHygon>
             auto stream = static_cast<cudaStream_t>(stream_);
             auto *x = static_cast<T *>(input.data());
             auto *r = static_cast<T *>(residual.data());
-            if (weight) {
-              HygonRms4096<T, true><<<grid, kHygonRmsThreads, 0, stream>>>(
-                  x, r, static_cast<const T *>(weight->data()), epsilon_);
+            if (dim_ == 4096) {
+              if (weight) {
+                HygonPackedRms<T, true, 4096><<<grid, kHygonRmsThreads, 0, stream>>>(
+                    x, r, static_cast<const T *>(weight->data()), epsilon_);
+              } else {
+                HygonPackedRms<T, false, 4096><<<grid, kHygonRmsThreads, 0, stream>>>(
+                    x, r, nullptr, epsilon_);
+              }
             } else {
-              HygonRms4096<T, false><<<grid, kHygonRmsThreads, 0, stream>>>(
-                  x, r, nullptr, epsilon_);
+              if (weight) {
+                HygonPackedRms<T, true, 8192><<<grid, kHygonRmsThreads, 0, stream>>>(
+                    x, r, static_cast<const T *>(weight->data()), epsilon_);
+              } else {
+                HygonPackedRms<T, false, 8192><<<grid, kHygonRmsThreads, 0, stream>>>(
+                    x, r, nullptr, epsilon_);
+              }
             }
             return;
           }

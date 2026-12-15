@@ -32,34 +32,30 @@ __global__ void HygonWaveTopkSoftmax(const Input *logits, float *weights,
     float weight0 = a / sum, weight1 = b / sum;
     if (!isfinite(weight0)) weight0 = 0.0f;
     if (!isfinite(weight1)) weight1 = 0.0f;
-    int index0 = lane, index1 = lane + kWave;
+    // All lanes remain active. Scores are nonnegative after softmax.
     float selected_sum = 0.0f;
-    for (int rank = 0; rank < topk; ++rank) {
-        const bool high_is_better = IsBetter(weight1, index1, weight0, index0);
-        float score = high_is_better ? weight1 : weight0;
-        int index = high_is_better ? index1 : index0;
-        for (int d = 32; d > 0; d /= 2) {
-            const float other_score = __shfl_xor_sync(kMask, score, d, kWave);
-            const int other_index = __shfl_xor_sync(kMask, index, d, kWave);
-            if (IsBetter(other_score, other_index, score, index)) {
-                score = other_score;
-                index = other_index;
-            }
-        }
-        if (lane == 0) {
-            out_weights[rank] = score;
-            out_indices[rank] = static_cast<Index>(index);
-            out_sources[rank] = rank * num_tokens + token;
-            selected_sum += score;
-        }
-        if (index0 == index) index0 = -1;
-        if (index1 == index) index1 = -1;
+    float mine = 0.0f;
+    int expert = 0;
+#pragma unroll
+    for (int rank = 0; rank < 8; ++rank) {
+        if (rank >= topk) break;
+        float score = fmaxf(weight0, weight1);
+#pragma unroll
+        for (int d = 32; d > 0; d >>= 1)
+            score = fmaxf(score, __shfl_xor_sync(kMask, score, d, kWave));
+        const unsigned long long left = __ballot_sync(kMask, weight0 == score);
+        const unsigned long long right = __ballot_sync(kMask, weight1 == score);
+        int winner = left ? __ffsll(left)-1 : 63+__ffsll(right);
+        if (lane == rank) { mine = score; expert = winner; }
+        selected_sum += score;
+        if (winner == lane) weight0 = -1.0f;
+        if (winner == lane+64) weight1 = -1.0f;
     }
-    if (lane == 0 && renormalize && selected_sum > 0.0f) {
-        const float inverse_sum = 1.0f / selected_sum;
-        for (int rank = 0; rank < topk; ++rank) {
-            out_weights[rank] *= inverse_sum;
-        }
+    if (lane < topk) {
+        if (renormalize && selected_sum > 0.0f) mine *= (1.0f / selected_sum);
+        out_weights[lane] = mine;
+        out_indices[lane] = static_cast<Index>(expert);
+        out_sources[lane] = lane * num_tokens + token;
     }
 }
 

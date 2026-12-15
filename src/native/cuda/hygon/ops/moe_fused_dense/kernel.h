@@ -18,7 +18,13 @@ public:
         return !bias1 && !bias2
             && MoeFusedDense::supports(output, hidden, w13, w2, weights, ids, sorted,
                                         experts, total, block_size, bias1, bias2)
-            && hidden.size(0) <= 256 && hidden.size(1) <= 16384 && w2.size(2) <= 4096
+            && (hidden.size(0) <= 256
+#if __has_include("split09_images.h") && __has_include("experts09_images.h")
+             ||
+                (hidden.size(0) <= 4096 && hidden.size(1)==4096 &&
+                 w2.size(2)==192 && w13.size(0)==128 && ids.size(1)==8 && block_size==16)
+#endif
+                ) && hidden.size(1) <= 16384 && w2.size(2) <= 4096
             && ids.size(1) <= 16
             && output.IsContiguous() && hidden.IsContiguous() && w13.IsContiguous()
             && w2.IsContiguous() && weights.IsContiguous() && sorted.IsContiguous()
