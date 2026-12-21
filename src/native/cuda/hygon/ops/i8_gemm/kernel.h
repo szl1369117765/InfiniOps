@@ -12,6 +12,7 @@
 #include <type_traits>
 
 #include "base/i8_gemm.h"
+#include "base/qwen3_panel_config.h"
 #include "i8_aot.h"
 #include <memory>
 #include "gemv_wave64.cuh"
@@ -375,6 +376,8 @@ __global__ void ScaleInteger(T* output,const int32_t* integer,const float* as,
   }
 }
 
+#include "qwen3_projection.cuh"
+#include "fm9g_projection.cuh"
 }  // namespace hygon_i8_gemm
 
 template <>
@@ -391,12 +394,51 @@ class Operator<I8Gemm, Device::Type::kHygon> : public I8Gemm {
   Operator(const Config& config, Tensor c, const Tensor a, const Tensor as,
            const Tensor b, const Tensor bs, const std::optional<Tensor> bias)
       : I8Gemm(c, a, as, b, bs, bias) {
+    if (dynamic_cast<const FM9GPanelConfig*>(&config)) {
+      cudaDeviceProp prop{};
+      if (!supports(c,a,as,b,bs,bias) || !fm_shape(c,a,as,b,bias) ||
+          cudaGetDeviceProperties(&prop,c.device().index()) != cudaSuccess ||
+          prop.warpSize != 64 || !std::strstr(prop.name, "gfx936"))
+        throw std::invalid_argument("Unsupported FM9G panel projection");
+      fm_panel_ = true;
+      return;
+    }
+    if (dynamic_cast<const Qwen3PanelConfig*>(&config) && (as.ndim() != 2 || as.size(1) <= 1))
+      throw std::invalid_argument("Expected Qwen3 grouped activation scales");
+    const char* fm = std::getenv("INFINIOPS_FM9G_W8A8_TP8");
+    if (fm && std::strcmp(fm, "1") == 0 && typeid(config) == typeid(Config) &&
+        supports(c, a, as, b, bs, bias) && fm_shape(c, a, as, b, bias)) {
+      cudaDeviceProp prop{};
+      fm9g_decode_ = cudaGetDeviceProperties(&prop, c.device().index()) == cudaSuccess &&
+          prop.warpSize == 64 && std::strstr(prop.name, "gfx936") != nullptr;
+    }
+    if (as.ndim() == 2 && as.size(1) > 1) {
+      // This path is opt-in, uses no BLAS workspace and requires wave64 MMAC.
+      cudaDeviceProp prop{};
+      qwen_panel_ = dynamic_cast<const Qwen3PanelConfig*>(&config) != nullptr;
+      if ((qwen_panel_ ? a.size(0) != 4 : typeid(config) != typeid(Config)) ||
+          !supports(c, a, as, b, bs, bias) ||
+          cudaGetDeviceProperties(&prop, c.device().index()) != cudaSuccess ||
+          prop.warpSize != 64 || std::strstr(prop.name, "gfx936") == nullptr)
+        throw std::invalid_argument("Unsupported Qwen3 grouped INT8 activation layout or device");
+      return;
+    }
     if ((a.ndim() == 2 && c.ndim() == 2 && a.size(0) <= (wide_enabled()?64:16) &&
          a.size(1) == 4096 && c.size(1) == 1536 && c.dtype() == DataType::kBFloat16) ||
         WqBDecodeShape(c, a, b, bias)) {
       cudaDeviceProp prop{};
       gfx936_matrix_ = cudaGetDeviceProperties(&prop, c.device().index()) == cudaSuccess &&
                            std::strstr(prop.name, "gfx936") != nullptr;
+    }
+    if (typeid(config) == typeid(Config) && supports(c, a, as, b, bs, bias) &&
+        !bias && c.dtype() == DataType::kBFloat16 && (a.size(0) == 4 || a.size(0) == 16) &&
+        ((a.size(1) == 4096 && c.size(1) == 1280) ||
+         (a.size(1) == 1024 && c.size(1) == 4096))) {
+      const auto* enable = std::getenv("INFINIOPS_QWEN3_W8A8_PROJECTIONS");
+      cudaDeviceProp prop{};
+      qwen3_projection_ = enable && std::strcmp(enable, "1") == 0 &&
+          cudaGetDeviceProperties(&prop, c.device().index()) == cudaSuccess &&
+          prop.warpSize == 64 && std::strstr(prop.name, "gfx936") != nullptr;
     }
     if (UsePrefillBlas(c, a, b, bias)) {
       workspace_bytes_ = PrefillWorkspaceBytes(c);
@@ -443,13 +485,17 @@ class Operator<I8Gemm, Device::Type::kHygon> : public I8Gemm {
         (c.dtype() != DataType::kFloat32 && c.dtype() != DataType::kBFloat16 &&
          c.dtype() != DataType::kFloat16) ||
         c.shape() != Tensor::Shape{a.size(0), b.size(1)} ||
-        as.shape() != Tensor::Shape{a.size(0), 1} ||
-        bs.shape() != Tensor::Shape{b.size(1), 1} || !a.IsContiguous() ||
-        !c.IsContiguous() || !as.IsContiguous() || !bs.IsContiguous() ||
-        b.stride(0) != 1 || b.stride(1) != static_cast<ptrdiff_t>(b.size(0)) ||
+        (as.shape() != Tensor::Shape{a.size(0), 1} &&
+         !(as.ndim() == 2 && as.size(0) == a.size(0) && !bias && c.dtype() == DataType::kBFloat16 &&
+           ((a.size(1) == 4096 && b.size(1) == 1280 && as.size(1) == 16) ||
+            (a.size(1) == 1024 && b.size(1) == 4096 && as.size(1) == 8)) &&
+           !((reinterpret_cast<uintptr_t>(a.data()) | reinterpret_cast<uintptr_t>(b.data())) &
+             15u))) ||
+        bs.shape() != Tensor::Shape{b.size(1), 1} || !a.IsContiguous() || !c.IsContiguous() ||
+        !as.IsContiguous() || !bs.IsContiguous() || b.stride(0) != 1 ||
+        b.stride(1) != static_cast<ptrdiff_t>(b.size(0)) ||
         c.device().type() != Device::Type::kHygon || a.device() != c.device() ||
-        b.device() != c.device() || as.device() != c.device() ||
-        bs.device() != c.device())
+        b.device() != c.device() || as.device() != c.device() || bs.device() != c.device())
       return false;
     return !bias || (bias->device() == c.device() &&
                      bias->dtype() == c.dtype() && bias->shape() == c.shape() &&
@@ -460,6 +506,114 @@ class Operator<I8Gemm, Device::Type::kHygon> : public I8Gemm {
     if (!supports(c, a, as, b, bs, bias))
       throw std::invalid_argument("Unsupported Hygon INT8 GEMM");
     if (!c.numel()) return;
+    if (fm_panel_) {
+      if (!fm_shape(c,a,as,b,bias))
+        throw std::invalid_argument("Changed FM9G panel projection shape");
+      auto launch = [&](auto k, auto n, auto split) {
+        constexpr unsigned K = decltype(k)::value, N = decltype(n)::value,
+                           S = decltype(split)::value;
+        hygon_i8_gemm::FMDecode<K,N,S,true,(S==16 ? 8 : 4)><<<N / 16, S * 64, 0, static_cast<cudaStream_t>(stream_)>>>(
+            static_cast<__nv_bfloat16*>(c.data()), static_cast<const int8_t*>(a.data()),
+            static_cast<const float*>(as.data()), static_cast<const int8_t*>(b.data()),
+            static_cast<const float*>(bs.data()),
+            bias ? static_cast<const __nv_bfloat16*>(bias->data()) : nullptr, a.size(0));
+      };
+      using U8192 = std::integral_constant<unsigned,8192>;
+      using S4 = std::integral_constant<unsigned,4>;
+      if (a.size(1)==1024)
+        launch(std::integral_constant<unsigned,1024>{}, U8192{}, S4{});
+      else if (a.size(1)==3696)
+        launch(std::integral_constant<unsigned,3696>{}, U8192{}, std::integral_constant<unsigned,2>{});
+      else if (a.size(0)==16 && c.size(1)==7392)
+        launch(U8192{},std::integral_constant<unsigned,7392>{},std::integral_constant<unsigned,16>{});
+      else if (a.size(0)==16)
+        launch(U8192{},std::integral_constant<unsigned,3072>{},std::integral_constant<unsigned,16>{});
+      else if (c.size(1)==7392)
+        launch(U8192{},std::integral_constant<unsigned,7392>{}, S4{});
+      else
+        launch(U8192{},std::integral_constant<unsigned,3072>{}, S4{});
+      if (cudaGetLastError() != cudaSuccess)
+        throw std::runtime_error("FM9G panel projection failed");
+      return;
+    }
+    if (fm9g_decode_ && fm_shape(c, a, as, b, bias)) {
+      auto launch = [&](auto k, auto n, auto split) {
+        constexpr unsigned K = decltype(k)::value, N = decltype(n)::value,
+                           S = decltype(split)::value;
+        hygon_i8_gemm::FMDecode<K, N, S><<<N / 16, S * 64, 0, static_cast<cudaStream_t>(stream_)>>>(
+            static_cast<__nv_bfloat16*>(c.data()), static_cast<const int8_t*>(a.data()),
+            static_cast<const float*>(as.data()), static_cast<const int8_t*>(b.data()),
+            static_cast<const float*>(bs.data()),
+            bias ? static_cast<const __nv_bfloat16*>(bias->data()) : nullptr, a.size(0));
+      };
+      using U8192 = std::integral_constant<unsigned, 8192>;
+      using S16 = std::integral_constant<unsigned, 16>;
+      if (a.size(1) == 1024)
+        launch(std::integral_constant<unsigned, 1024>{}, U8192{}, std::integral_constant<unsigned, 1>{});
+      else if (a.size(1) == 3696)
+        launch(std::integral_constant<unsigned, 3696>{}, U8192{}, S16{});
+      else if (c.size(1) == 7392)
+        launch(U8192{}, std::integral_constant<unsigned, 7392>{}, S16{});
+      else
+        launch(U8192{}, std::integral_constant<unsigned, 3072>{}, S16{});
+      if (cudaGetLastError() != cudaSuccess)
+        throw std::runtime_error("FM9G TP8 INT8 projection failed");
+      return;
+    }
+    if (as.size(1) > 1) {
+      auto dispatch = [&](auto k, auto n, auto split) {
+        constexpr unsigned K = decltype(k)::value, N = decltype(n)::value,
+                           S = decltype(split)::value;
+        if (qwen_panel_) {
+          hygon_i8_gemm::QwenBlockProjection<K, N, S, true><<<N / 16, S * 64, 0,
+              static_cast<cudaStream_t>(stream_)>>>(
+              static_cast<__nv_bfloat16*>(c.data()), static_cast<const int8_t*>(a.data()),
+              static_cast<const float*>(as.data()), static_cast<const int8_t*>(b.data()),
+              static_cast<const float*>(bs.data()), a.size(0));
+          return;
+        }
+        hygon_i8_gemm::QwenBlockProjection<K, N, S><<<dim3(N / 16, (a.size(0) + 15) / 16), S * 64,
+                                                      0, static_cast<cudaStream_t>(stream_)>>>(
+            static_cast<__nv_bfloat16*>(c.data()), static_cast<const int8_t*>(a.data()),
+            static_cast<const float*>(as.data()), static_cast<const int8_t*>(b.data()),
+            static_cast<const float*>(bs.data()), a.size(0));
+      };
+      if (a.size(1) == 4096) {
+        if (a.size(0) <= 16)
+          dispatch(std::integral_constant<unsigned, 4096>{},
+                   std::integral_constant<unsigned, 1280>{}, std::integral_constant<unsigned, 4>{});
+        else
+          dispatch(std::integral_constant<unsigned, 4096>{},
+                   std::integral_constant<unsigned, 1280>{}, std::integral_constant<unsigned, 1>{});
+      } else
+        dispatch(std::integral_constant<unsigned, 1024>{}, std::integral_constant<unsigned, 4096>{},
+                 std::integral_constant<unsigned, 1>{});
+      if (cudaGetLastError() != cudaSuccess)
+        throw std::runtime_error("Qwen grouped projection failed");
+      return;
+    }
+    if (qwen3_projection_ && !bias && c.dtype() == DataType::kBFloat16 &&
+        (a.size(0) == 4 || a.size(0) == 16) &&
+        ((a.size(1) == 4096 && c.size(1) == 1280) ||
+         (a.size(1) == 1024 && c.size(1) == 4096)) &&
+        ((reinterpret_cast<uintptr_t>(a.data()) | reinterpret_cast<uintptr_t>(b.data())) & 15u) == 0) {
+      auto launch = [&](auto k, auto n, auto split) {
+        constexpr unsigned K = decltype(k)::value, N = decltype(n)::value, S = decltype(split)::value;
+        hygon_i8_gemm::QwenProjection<K, N, S><<<N / 16, S * 64, 0, static_cast<cudaStream_t>(stream_)>>>(
+            static_cast<__nv_bfloat16*>(c.data()), static_cast<const int8_t*>(a.data()),
+            static_cast<const float*>(as.data()), static_cast<const int8_t*>(b.data()),
+            static_cast<const float*>(bs.data()), a.size(0));
+      };
+      if (a.size(1) == 4096)
+        launch(std::integral_constant<unsigned, 4096>{}, std::integral_constant<unsigned, 1280>{},
+               std::integral_constant<unsigned, 4>{});
+      else
+        launch(std::integral_constant<unsigned, 1024>{}, std::integral_constant<unsigned, 4096>{},
+               std::integral_constant<unsigned, 1>{});
+      if (cudaGetLastError() != cudaSuccess)
+        throw std::runtime_error("Qwen3 W8A8 projection launch failed");
+      return;
+    }
     if (const auto* joined = dynamic_cast<const DeepseekV4JoinedQkvConfig*>(config_ptr_.get())) {
       using namespace hygon_i8_gemm;
       const unsigned rows = a.size(0);
@@ -834,6 +988,18 @@ class Operator<I8Gemm, Device::Type::kHygon> : public I8Gemm {
   }
 
   bool gfx936_matrix_{};
+  static bool fm_shape(Tensor c, Tensor a, Tensor as, Tensor b, const std::optional<Tensor>& bias) {
+    const auto k = a.size(1), n = c.size(1);
+    return (a.size(0) == 4 || a.size(0) == 8 || a.size(0) == 16) && as.size(1) == 1 &&
+        c.dtype() == DataType::kBFloat16 &&
+        (!bias || (bias->stride(0) == 0 && bias->stride(1) == 1)) &&
+        !((reinterpret_cast<uintptr_t>(a.data()) | reinterpret_cast<uintptr_t>(b.data())) & 15u) &&
+        ((k == 8192 && (n == 3072 || n == 7392)) || ((k == 1024 || k == 3696) && n == 8192));
+  }
+  bool qwen_panel_{};
+  bool fm_panel_{};
+  bool fm9g_decode_{};
+  bool qwen3_projection_{};
   static constexpr int kPrefillMinRows = 64;
   static constexpr size_t kPrefillTileRows = 4096;
 

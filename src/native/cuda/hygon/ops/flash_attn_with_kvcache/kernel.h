@@ -6,6 +6,7 @@
 #include "base/flash_attn_with_kvcache.h"
 #include "decode.cuh"
 #include "streaming_decode.cuh"
+#include "fm9g_decode.cuh"
 #include "gqa_plan.h"
 #if __has_include("q9_images.h")
 #include "q9_plan.h"
@@ -93,6 +94,7 @@ class Operator<FlashAttnWithKvcache, Device::Type::kHygon, 0>
         if (!q9_)
 #endif
           gqa_=hygon_cache_decode::GqaPlan::Create(q,k_cache,v_cache,*cache_seqlens,*block_table,out);
+        mha_bytes_ = MhaWorkspace(q, k_cache, v_cache, *cache_seqlens, *block_table, out);
       }
   }
   template <class Lengths>
@@ -114,7 +116,7 @@ class Operator<FlashAttnWithKvcache, Device::Type::kHygon, 0>
 #ifdef INFINIOPS_Q9_KV_AOT
     if (q9_) return q9_->Bytes();
 #endif
-    return gqa_ ? gqa_->Bytes() : 0; }
+    return gqa_ ? gqa_->Bytes() : mha_bytes_; }
   void operator()(INFINI_HYGON_KVCACHE_PARAMS(int64_t)) const override {
     throw std::invalid_argument(
         "Hygon native KV decode requires device metadata");
@@ -165,6 +167,40 @@ class Operator<FlashAttnWithKvcache, Device::Type::kHygon, 0>
         float(softmax_scale.value_or(1.0 / std::sqrt(double(q.size(3)))));
     auto run = [&](auto tag) {
       using T = decltype(tag);
+      if (mha_bytes_ && workspace_ && workspace_size_in_bytes_ >= mha_bytes_ &&
+          !(reinterpret_cast<uintptr_t>(workspace_) & 15u) &&
+          MhaWorkspace(q, k_cache, v_cache, *cache_seqlens, *block_table, out) == mha_bytes_) {
+        const int parts = s.blocks * 4;
+        auto stream = static_cast<cudaStream_t>(stream_);
+        auto* tmp = static_cast<float*>(workspace_);
+        auto* lengths = static_cast<const int32_t*>(cache_seqlens->data());
+        if (s.batch == 4 && parts == 32 && q.dtype() == DataType::kBFloat16) {
+          MhaPageSplit<T,128><<<dim3(8, 16, s.batch), 512, 0, stream>>>(
+              static_cast<const T*>(q.data()), static_cast<const T*>(k_cache.data()),
+              static_cast<const T*>(v_cache.data()), lengths,
+              static_cast<const int32_t*>(block_table->data()), s, scale, tmp);
+          if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("FM9G MHA split failed");
+          MhaMergeFour<T,16,128><<<32,512,0,stream>>>(static_cast<T*>(out.data()),tmp,lengths);
+          return;
+        }
+        MhaPageSplit<T><<<dim3(8, parts, s.batch), 512, 0, stream>>>(
+            static_cast<const T*>(q.data()), static_cast<const T*>(k_cache.data()),
+            static_cast<const T*>(v_cache.data()), lengths,
+            static_cast<const int32_t*>(block_table->data()), s, scale, tmp);
+        if (cudaGetLastError() != cudaSuccess)
+          throw std::runtime_error("Hygon MHA split launch failed");
+        if (s.batch == 4 && parts == 32) {
+          MhaMergeFour<T,32><<<32,512,0,stream>>>(static_cast<T*>(out.data()),tmp,lengths);
+          return;
+        }
+        if (s.batch == 4 && parts == 128) {
+          MhaMergeFour<T,128><<<32,512,0,stream>>>(static_cast<T*>(out.data()),tmp,lengths);
+          return;
+        }
+        MhaPageMerge<T><<<s.batch * 8, 512, 0, stream>>>(
+            static_cast<T*>(out.data()), tmp, lengths, parts);
+        return;
+      }
       if (s.blocks * s.page_size > 1024) {
 #define INFINI_HYGON_STREAM(D) \
   DecodeStreaming<T,D><<<dim3(s.heads,s.batch),1024,0,static_cast<cudaStream_t>(stream_)>>>( \
@@ -219,6 +255,27 @@ class Operator<FlashAttnWithKvcache, Device::Type::kHygon, 0>
   std::shared_ptr<hygon_cache_decode::Q9Plan> q9_;
 #endif
   std::shared_ptr<hygon_cache_decode::GqaPlan> gqa_;
+  size_t mha_bytes_ = 0;
+  // Dense TP8 MHA only. Qwen GQA, MLA, larger caches and other layouts
+  // retain their original plans. Graph replays reuse caller-owned scratch.
+  static size_t MhaWorkspace(Tensor q, Tensor k, Tensor v, Tensor lengths,
+                             Tensor table, Tensor y) {
+    if (q.size(1) != 1 || q.size(2) != 8 || q.size(3) != 128 ||
+        (q.size(0) != 4 && q.size(0) != 16) || k.size(1) != 256 ||
+        k.size(2) != 8 || k.size(3) != 128 || k.size(0) > 8191 ||
+        table.size(1) < 1 || table.size(1) > 32 ||
+        (q.dtype() != DataType::kBFloat16 && q.dtype() != DataType::kFloat16) ||
+        q.stride(3) != 1 || q.stride(2) != 128 ||
+        (q.stride(0) != 1024 && q.stride(0) != 3072) ||
+        // InfiniLM inserts the length-one query axis with stride zero.
+        // This axis is never indexed. Validate the three strides we do use.
+        y.stride(0) != 1024 || y.stride(2) != 128 || y.stride(3) != 1 ||
+        !k.IsContiguous() || !v.IsContiguous() ||
+        !lengths.IsContiguous() || !table.IsContiguous()) return 0;
+    for (const auto& z : {q, k, v})
+      if (reinterpret_cast<uintptr_t>(z.data()) & 15u) return 0;
+    return size_t(q.size(0)) * 8 * table.size(1) * 4 * 130 * sizeof(float);
+  }
   template <class Lengths>
   static Tensor checked_q(INFINI_HYGON_KVCACHE_PARAMS(Lengths)) {
     if (!supports(INFINI_HYGON_KVCACHE_VALUES))

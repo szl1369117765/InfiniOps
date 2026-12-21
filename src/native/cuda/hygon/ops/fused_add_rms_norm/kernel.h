@@ -84,6 +84,13 @@ class Operator<FusedAddRmsNorm, Device::Type::kHygon>
               }
             } else {
               if (weight) {
+                if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+                  if (grid == 4) {
+                    hygon_norm_fastbits::FusedFour8192<T><<<4,1024,0,stream>>>(
+                        x, r, static_cast<const T*>(weight->data()), epsilon_);
+                    return;
+                  }
+                }
                 HygonPackedRms<T, true, 8192><<<grid, kHygonRmsThreads, 0, stream>>>(
                     x, r, static_cast<const T *>(weight->data()), epsilon_);
               } else {

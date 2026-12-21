@@ -19,9 +19,9 @@ template<class T> struct alignas(sizeof(T)*4) QuantPack4 { T v[4]; };
 template <typename T, int Width, int Threads = 128, bool DirectRatio = true, bool Tree = false>
 __global__ __launch_bounds__(Threads) void QuantizePackedReplay(const T* input, int8_t* output, float* scales,
                               size_t rows) {
-  static_assert(Width % (Threads * 4) == 0, "Packed row must divide the launch size");
+  static_assert(Width % 4 == 0, "Packed row requires groups of four");
   constexpr int kWave = 64;
-  constexpr int kValues = Width / Threads;
+  constexpr int kValues = ((Width + Threads * 4 - 1) / (Threads * 4)) * 4;
   const int tid = threadIdx.x;
   const int lane = tid & (kWave - 1);
   __shared__ float wave_maxima[Threads / kWave];
@@ -31,8 +31,10 @@ __global__ __launch_bounds__(Threads) void QuantizePackedReplay(const T* input, 
     float maximum = 0.0f;
 #pragma unroll
     for (int i = 0; i < kValues / 4; ++i) {
-      const auto packed = *reinterpret_cast<const QuantPack4<T>*>(
-          input + row * Width + tid * 4 + i * Threads * 4);
+      // Zero-fill the last partial group of threads, never read the next row.
+      const bool active = tid * 4 + i * Threads * 4 < Width;
+      const auto packed = active ? *reinterpret_cast<const QuantPack4<T>*>(
+          input + row * Width + tid * 4 + i * Threads * 4) : QuantPack4<T>{};
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
         values[i*4+j] = Caster<Device::Type::kHygon>::template Cast<float>(packed.v[j]);
@@ -87,7 +89,8 @@ __global__ __launch_bounds__(Threads) void QuantizePackedReplay(const T* input, 
         const int q = __float2int_rn(values[i*4+j] * inverse);
         packed |= static_cast<uint32_t>(static_cast<uint8_t>(min(max(q,-127),127))) << (8*j);
       }
-      *reinterpret_cast<uint32_t*>(output + row * Width + tid * 4 + i * Threads * 4) = packed;
+      if (tid * 4 + i * Threads * 4 < Width)
+        *reinterpret_cast<uint32_t*>(output + row * Width + tid * 4 + i * Threads * 4) = packed;
     }
     // Blocks may process several rows when the grid is capped.
 

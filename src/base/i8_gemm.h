@@ -2,6 +2,7 @@
 #include <optional>
 
 #include "operator.h"
+#include "fm9g_panel_config.h"
 namespace infini::ops {
 // WQ_A and WKV share one projection. The logical output buffer contains
 // contiguous [M,1024] Q rows followed by contiguous [M,512] KV rows.
@@ -46,6 +47,9 @@ struct CacheKeyBuilder<I8Gemm> {
   detail::CacheKey operator()(const Config& config, const Args&... args) const {
     if (const auto* joined = dynamic_cast<const DeepseekV4JoinedQkvConfig*>(&config)) {
       return detail::CacheKey::Build(config.implementation_index(), true, joined->scale_first, joined->split_k, args...);
+    }
+    if (dynamic_cast<const FM9GPanelConfig*>(&config)) {
+      return detail::CacheKey::Build(config.implementation_index(), "FM9GPanel", args...);
     }
     if (dynamic_cast<const DeepseekV4WoBFloatConfig*>(&config)) {
       return detail::CacheKey::Build(config.implementation_index(), false, args...);

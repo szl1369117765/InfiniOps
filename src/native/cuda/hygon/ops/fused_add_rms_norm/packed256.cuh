@@ -59,3 +59,39 @@ template<class T,bool Dpp> __global__ void FusedPacked256(
  x[i]=make_uint2(OutputPair<T>(rounded.x,weights.x,inverse,weight!=nullptr),OutputPair<T>(rounded.y,weights.y,inverse,weight!=nullptr));
 }
 }
+
+namespace infini::ops::hygon_norm_fastbits {
+// FM9G four-request decode. Use packed BF16 conversion to avoid register
+// spills and reduce the FP32 sums in two stages.
+template<class T>
+__global__ __launch_bounds__(1024) void FusedFour8192(
+    T* __restrict__ input, T* __restrict__ residual,
+    const T* __restrict__ weight, float eps) {
+    auto* x = reinterpret_cast<uint4*>(input + blockIdx.x * 8192);
+    auto* r = reinterpret_cast<uint4*>(residual + blockIdx.x * 8192);
+    const auto* w = reinterpret_cast<const uint4*>(weight);
+    const int t = threadIdx.x;
+    const uint4 a=x[t], b=r[t], weights=w[t];
+    uint4 rnd;
+    float ss = 0.0f;
+    rnd.x=AddPair<T>(a.x,b.x,ss);
+    rnd.y=AddPair<T>(a.y,b.y,ss);
+    rnd.z=AddPair<T>(a.z,b.z,ss);
+    rnd.w=AddPair<T>(a.w,b.w,ss);
+    r[t]=rnd;
+    // Each wave accumulates 512 channels with FP32 reduction.
+    __shared__ float partial[16];
+#pragma unroll
+    for (int d=32;d;d>>=1) ss+=__shfl_down_sync(0xffffffffffffffffull,ss,d,64);
+    if (!(t&63)) partial[t>>6]=ss;
+    __syncthreads();
+    float total=partial[t&15];
+#pragma unroll
+    for (int d=8;d;d>>=1) total+=__shfl_xor_sync(0xffffffffffffffffull,total,d,16);
+    const float scale=rsqrtf(total/8192.f + eps);
+    x[t]=make_uint4(OutputPair<T>(rnd.x,weights.x,scale,true),
+                    OutputPair<T>(rnd.y,weights.y,scale,true),
+                    OutputPair<T>(rnd.z,weights.z,scale,true),
+                    OutputPair<T>(rnd.w,weights.w,scale,true));
+}
+} // namespace infini::ops::hygon_norm_fastbits

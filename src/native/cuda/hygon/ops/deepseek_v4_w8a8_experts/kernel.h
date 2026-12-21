@@ -14,6 +14,8 @@
 #include "base/deepseek_v4_w8a8_experts.h"
 #include "kernel_v2.cuh"
 #include "grouped.cuh"
+#include "base/qwen3_route_config.h"
+#include "qwen3.cuh"
 #include "packed.cuh"
 #include "math.cuh"
 #include "q4_group.cuh"
@@ -181,13 +183,35 @@ class Operator<DeepseekV4W8a8Experts, Device::Type::kHygon>
                        const Tensor down_scale, double limit,
                        const std::optional<double> routed_scale,
                        const Tensor out) {
+    return valid(false, x, weights, indices, gate_up, gate_up_scale, down, down_scale, limit, routed_scale, out);
+  }
+  static bool supports(const Config& config, const Tensor x, const Tensor weights,
+                       const Tensor indices, const Tensor gate_up,
+                       const Tensor gate_up_scale, const Tensor down,
+                       const Tensor down_scale, double limit,
+                       const std::optional<double> routed_scale,
+                       const Tensor out) {
+    return valid(dynamic_cast<const Qwen3RouteConfig*>(&config) != nullptr,
+                 x, weights, indices, gate_up, gate_up_scale, down, down_scale, limit, routed_scale, out);
+  }
+  static bool valid(bool fused, const Tensor x, const Tensor weights,
+                       const Tensor indices, const Tensor gate_up,
+                       const Tensor gate_up_scale, const Tensor down,
+                       const Tensor down_scale, double limit,
+                       const std::optional<double> routed_scale,
+                       const Tensor out) {
+    if (fused && (x.dtype()!=DataType::kBFloat16 || x.shape()!=Tensor::Shape{4,4096} ||
+                  weights.shape()!=Tensor::Shape{4,128} || weights.dtype()!=DataType::kBFloat16 ||
+                  indices.shape()!=Tensor::Shape{4,8} || down.shape()!=Tensor::Shape{128,4096,192} ||
+                  routed_scale!=1.0 || limit!=std::numeric_limits<float>::max()))
+      return false;
     if (x.device().type() != Device::Type::kHygon || x.ndim() != 2 ||
         weights.ndim() != 2 || gate_up.ndim() != 3 || down.ndim() != 3 ||
         out.shape() != x.shape() || out.dtype() != x.dtype() ||
         (x.dtype() != DataType::kBFloat16 && x.dtype() != DataType::kFloat32) ||
-        weights.dtype() != DataType::kFloat32 ||
+        (!fused && weights.dtype() != DataType::kFloat32) ||
         indices.dtype() != DataType::kInt64 ||
-        weights.shape() != indices.shape() || weights.size(0) != x.size(0) ||
+        (!fused && weights.shape() != indices.shape()) || weights.size(0) != x.size(0) ||
         gate_up.dtype() != DataType::kInt8 || down.dtype() != DataType::kInt8 ||
         gate_up_scale.dtype() != DataType::kFloat32 ||
         down_scale.dtype() != DataType::kFloat32 || !std::isfinite(limit) ||
@@ -220,12 +244,23 @@ class Operator<DeepseekV4W8a8Experts, Device::Type::kHygon>
            const Tensor gate_up, const Tensor gate_up_scale, const Tensor down,
            const Tensor down_scale, double limit,
            const std::optional<double> routed_scale, Tensor out)
+      : Operator(Config{}, x, weights, indices, gate_up, gate_up_scale, down, down_scale, limit, routed_scale, out) {}
+  Operator(const Config& config, const Tensor x, const Tensor weights, const Tensor indices,
+           const Tensor gate_up, const Tensor gate_up_scale, const Tensor down,
+           const Tensor down_scale, double limit,
+           const std::optional<double> routed_scale, Tensor out)
       : DeepseekV4W8a8Experts(x, weights, indices, gate_up, gate_up_scale, down,
-                              down_scale, limit, routed_scale, out) {
-    if (!supports(x, weights, indices, gate_up, gate_up_scale, down, down_scale,
+                              down_scale, limit, routed_scale, out),
+        fused_router_(dynamic_cast<const Qwen3RouteConfig*>(&config) != nullptr) {
+    if (!valid(fused_router_, x, weights, indices, gate_up, gate_up_scale, down, down_scale,
                   limit, routed_scale, out))
       throw std::invalid_argument(
           "DeepSeek V4 W8A8 expert input is unsupported");
+    qwen3_ = x.dtype() == DataType::kBFloat16 && routed_scale == 1.0 &&
+        limit == std::numeric_limits<float>::max() &&
+        qwen3_w8a8::enabled(x.size(0), x.size(1), down.size(2), down.size(0),
+                            indices.size(1), x.device().index());
+    if (fused_router_ && !qwen3_) throw std::invalid_argument("Qwen3 fused routing unavailable");
     grouped_ = x.dtype() == DataType::kBFloat16 &&
         (expert_grouped::supported(x.size(0), down.size(0), x.size(1), down.size(2),
                                   weights.size(1), routed_scale.has_value()) || expert_pack::supported(x.size(0), down.size(0), x.size(1), down.size(2),
@@ -255,7 +290,7 @@ class Operator<DeepseekV4W8a8Experts, Device::Type::kHygon>
                                            x.data(), stream_, x.size(0));
     profile.SetVariant(1);
 #endif
-    if (!supports(x, weights, indices, gate_up, gate_up_scale, down, down_scale,
+    if (!valid(fused_router_, x, weights, indices, gate_up, gate_up_scale, down, down_scale,
                   limit, routed_scale, out) ||
         workspace_bytes(x, weights, down.size(2), down.size(0), routed_scale.has_value()) != workspace_bytes_ ||
         workspace_size_in_bytes_ < workspace_bytes_ || !workspace_)
@@ -276,6 +311,8 @@ class Operator<DeepseekV4W8a8Experts, Device::Type::kHygon>
       std::numeric_limits<int32_t>::max() / (127 * 128);
   size_t workspace_bytes_{};
   bool grouped_{};
+  bool qwen3_{};
+  bool fused_router_{};
 
   size_t dtk_scratch_offset_{};
   size_t dtk_workspace_bytes_{};
@@ -331,9 +368,10 @@ class Operator<DeepseekV4W8a8Experts, Device::Type::kHygon>
   size_t workspace_bytes(const Tensor& x, const Tensor& weights,
                                 size_t inner, size_t experts, bool routed) const {
     using namespace deepseek_v4_w8a8_detail;
-    const size_t tokens = x.size(0), routes = weights.numel();
+    const size_t tokens = x.size(0), routes = fused_router_ ? tokens * qwen3_w8a8::kTopK : weights.numel();
     const size_t bytes = (routes * inner + tokens + routes) * sizeof(float) +
                          tokens * x.size(1) + routes * inner;
+    if (qwen3_) return bytes + qwen3_w8a8::scratch_bytes(routes);
     const bool reserve_groups = group_shape(x, weights, inner, experts, routed) ||
         (routed && decode_group_enabled(true) &&
          decode_group_shape(x, weights, inner, experts, true));
@@ -351,7 +389,7 @@ class Operator<DeepseekV4W8a8Experts, Device::Type::kHygon>
               const std::optional<double> routed_scale, Tensor out) const {
     using namespace deepseek_v4_w8a8_detail;
     const auto stream = static_cast<cudaStream_t>(stream_);
-    const auto routes = weights.numel(), inner = down.size(2);
+    const auto routes = indices.numel(), inner = down.size(2);
     const auto* ids = static_cast<const int64_t*>(indices.data());
     const auto tokens = x.size(0), hidden = x.size(1);
     auto* activated = static_cast<float*>(workspace_);
@@ -359,6 +397,28 @@ class Operator<DeepseekV4W8a8Experts, Device::Type::kHygon>
     auto* activation_scale = input_scale + tokens;
     auto* q_input = reinterpret_cast<int8_t*>(activation_scale + routes);
     auto* q_activated = q_input + tokens * hidden;
+    if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+      const int panel = (down.size(0) == qwen3_w8a8::kExperts && hidden == qwen3_w8a8::kHidden &&
+                         inner == qwen3_w8a8::kInner && indices.size(1) == qwen3_w8a8::kTopK)
+          ? qwen3_w8a8::infinilm_qwen3_w8a8_panel_v1(0, gate_up.data(), down.data(), nullptr, nullptr) : 0;
+      if (panel < 0) throw std::runtime_error("Qwen3 W8A8 panel pointer mismatch");
+      if (qwen3_ && routed_scale == 1.0 && limit == std::numeric_limits<float>::max() &&
+          hidden == qwen3_w8a8::kHidden && inner == qwen3_w8a8::kInner &&
+          down.size(0) == qwen3_w8a8::kExperts && indices.size(1) == qwen3_w8a8::kTopK &&
+          ((reinterpret_cast<uintptr_t>(gate_up.data()) |
+            reinterpret_cast<uintptr_t>(down.data())) & 15u) == 0) {
+        const auto launch_qwen = panel ? qwen3_w8a8::run<true> : qwen3_w8a8::run<false>;
+        launch_qwen(stream, static_cast<const T*>(x.data()), ids,
+            static_cast<const float*>(weights.data()), static_cast<const int8_t*>(gate_up.data()),
+            static_cast<const float*>(gate_up_scale.data()), static_cast<const int8_t*>(down.data()),
+            static_cast<const float*>(down_scale.data()), static_cast<T*>(out.data()),
+            activated, input_scale, activation_scale, q_input, tokens, static_cast<float>(limit),
+            fused_router_ ? static_cast<const T*>(weights.data()) : nullptr,
+            fused_router_ ? const_cast<int64_t*>(ids) : nullptr);
+        return;
+      }
+      if (fused_router_ || panel) throw std::runtime_error("Qwen3 W8A8 panel shape unsupported, refusing dense fallback");
+    }
     if (routed_scale.has_value()) {
       const auto state = expert_pack::ind03_pack16_v1(0,gate_up.data(),down.data(),nullptr,nullptr);
       if (state < 0) throw std::runtime_error("Packed expert pointer pair mismatch");

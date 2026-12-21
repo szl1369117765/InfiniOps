@@ -1,4 +1,6 @@
 #pragma once
+#include <cstdlib>
+#include <cstring>
 #include "base/per_channel_quant_i8.h"
 #include "native/cuda/hygon/dynamic_int8_quant.cuh"
 #include "quantize_fixed.cuh"
@@ -32,6 +34,30 @@ class Operator<PerChannelQuantI8, Device::Type::kHygon>
     using namespace hygon_dynamic_int8;
     auto launch = [&](auto tag) {
       using T = decltype(tag);
+      // Four Qwen3 TP8 rows, reshaped as 16 QKV or 8 output groups per row.
+      // One wave handles an entire contiguous group without a cross-wave reduction.
+      if constexpr (std::is_same_v<T, __nv_bfloat16>) {
+        if (((x.size(0) == 64 && x.size(1) == 256) ||
+             (x.size(0) == 32 && x.size(1) == 128)) &&
+            !(reinterpret_cast<uintptr_t>(x.data()) & 7u) &&
+            !(reinterpret_cast<uintptr_t>(packed.data()) & 3u)) {
+          const char* blocks = std::getenv("INFINIOPS_QWEN3_W8A8_BLOCKS");
+          if (blocks && std::strcmp(blocks, "1") == 0) {
+            auto run = [&](auto width) {
+              constexpr int W = decltype(width)::value;
+              const unsigned rows = unsigned(x.size(0));
+              QuantizePackedReplay<T, W, 64><<<rows, 64, 0, static_cast<cudaStream_t>(stream_)>>>(
+                  static_cast<const T*>(x.data()), static_cast<int8_t*>(packed.data()),
+                  static_cast<float*>(scale.data()), rows);
+            };
+            if (x.size(1) == 256) run(std::integral_constant<int, 256>{});
+            else run(std::integral_constant<int, 128>{});
+            if (cudaGetLastError() != cudaSuccess)
+              throw std::runtime_error("Qwen short batch quant failed");
+            return;
+          }
+        }
+      }
       if constexpr (std::is_same_v<T, __half>) {
         if (x.size(0) <= 128 && (x.size(1) == 2048 || x.size(1) == 4096) &&
             (reinterpret_cast<uintptr_t>(x.data()) % 8) == 0 &&
@@ -68,6 +94,17 @@ class Operator<PerChannelQuantI8, Device::Type::kHygon>
             static_cast<const T*>(x.data()), static_cast<int8_t*>(packed.data()),
             static_cast<float*>(scale.data()), x.size(0));
         return;
+      }
+      if (x.size(1) == 3696 && x.size(0) <= 65535 && x.dtype() == DataType::kBFloat16 &&
+          !(reinterpret_cast<uintptr_t>(x.data()) % (4*sizeof(T))) &&
+          !(reinterpret_cast<uintptr_t>(packed.data()) % 4)) {
+        const auto* flag = std::getenv("INFINIOPS_FM9G_W8A8_TP8");
+        if (flag && std::strcmp(flag, "1") == 0) {
+          QuantizePackedReplay<T,3696,256><<<unsigned(x.size(0)),256,0,static_cast<cudaStream_t>(stream_)>>>(
+              static_cast<const T*>(x.data()),static_cast<int8_t*>(packed.data()),
+              static_cast<float*>(scale.data()),x.size(0));
+          return;
+        }
       }
       if (x.size(0)<=65535 && x.size(1)==8192 &&
           (reinterpret_cast<uintptr_t>(x.data())%(4*sizeof(T)))==0 &&
