@@ -30,6 +30,10 @@ struct Arguments {
   Pages swa;
   Pages extra;
 };
+#ifdef INFINIOPS_HYGON_C4_GFX936
+void run_compact(const Arguments&);
+#endif
+
 
 inline constexpr int kMaxScheduleRows = 64;
 inline int partition_capacity(int partitions, int rows, int64_t swa, int64_t extra) {

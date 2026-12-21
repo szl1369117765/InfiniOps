@@ -1,5 +1,15 @@
 #include "bridge.hpp"
 #include "decode64_compat.h"
+#ifdef INFINIOPS_HYGON_C4_GFX936
+namespace infini::ops::hygon_flash_mla::compatible_decode64 {
+#include "compact_prefill.cuh"
+}
+namespace infini::ops::hygon_flash_mla {
+void run_compact(const Arguments& a) {
+  if (!compatible_decode64::compact::try_run(a)) throw std::invalid_argument("invalid compact C4 arguments");
+}
+}
+#endif
 
 #include "params_hip.h"
 #include "gfx9/decode/combine/combine_hip.h"

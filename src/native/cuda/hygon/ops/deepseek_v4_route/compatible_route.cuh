@@ -250,19 +250,26 @@ static __global__ void RouteExpertParallel(const float* logits, const float* bia
   // wave selects from the shared probabilities after the publication barrier.
   // There is one row per CTA, so exiting the other waves cannot race a reuse.
   __shared__ float shared_probability[256];
+  __shared__ float shared_score[256];
   const size_t row = blockIdx.x;
-  shared_probability[threadIdx.x] = probability(logits[row * 256 + threadIdx.x]);
+  // Load each expert's bias alongside its logit. Publish both values at the
+  // existing barrier so the selection wave never waits on a second global
+  // read. Normalization must still use the uncorrected probabilities.
+  const unsigned col = threadIdx.x;
+  const float x = logits[row * 256 + col];
+  const float correction = bias ? bias[col] : 0.0f;
+  const float p = probability(x);
+  shared_probability[col] = p;
+  shared_score[col] = p + correction;
   __syncthreads();
   if (threadIdx.x >= kWave) return;
   {
     uint64_t keys[4];
-    float probabilities[4];
     bool unusual = false;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const unsigned expert = lane + i * kWave;
-      probabilities[i] = shared_probability[expert];
-      const float score = probabilities[i] + (bias ? bias[expert] : 0.0f);
+      const float score = shared_score[expert];
       unusual |= !isfinite(score);
       keys[i] = RouteKey(score, expert);
     }

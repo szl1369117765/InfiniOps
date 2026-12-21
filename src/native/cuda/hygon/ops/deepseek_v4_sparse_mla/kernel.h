@@ -303,6 +303,25 @@ class Operator<DeepseekV4SparseMla, Device::Type::kHygon>
     if (!supports(q, swa, indices, lengths, sink, extra, extra_indices, extra_lengths, extra_page_size, scale, out))
       throw std::invalid_argument("DeepSeek V4 sparse MLA inputs are unsupported");
     parallel_queries_ = v4_sparse_mla_detail::device_partitions(q);
+#if defined(INFINIOPS_HAVE_HYGON_FLASHMLA) && defined(INFINIOPS_HYGON_C4_GFX936)
+    // A compact prefill needs only one decoded copy of both paged tables.
+    // All query workgroups share it for this invocation, including during replay.
+    const auto* compact = std::getenv("INFINIOPS_DSV4_C4_PREFILL");
+    if (compact && std::strcmp(compact,"1")==0 && q.dtype()==DataType::kBFloat16 &&
+        q.size(1)==8 && q.size(0)>=128 && q.size(0)<=262144 && extra &&
+        extra_page_size==64 && indices.size(1)==128 && extra_indices &&
+        extra_indices->size(1)==512 && swa.size(0)>0 && extra->size(0)>0 &&
+        swa.size(0)<=8192 && extra->size(0)<=32768 &&
+        !(reinterpret_cast<uintptr_t>(q.data())%16) &&
+        !(reinterpret_cast<uintptr_t>(out.data())%16)) {
+      const size_t tokens=swa.size(0)*256 + extra->size(0)*64;
+      if (tokens<=2097152) {
+        workspace_bytes_=tokens*1024+255;
+        compact_prefill_=true;
+        return;
+      }
+    }
+#endif
 #ifdef INFINIOPS_HAVE_HYGON_FLASHMLA
     if (q.dtype() == DataType::kBFloat16 && q.size(1) <= 64) {
       const auto* mode = std::getenv("INFINIOPS_DSV4_PREFILL_MLA_REFERENCE");
@@ -356,6 +375,13 @@ class Operator<DeepseekV4SparseMla, Device::Type::kHygon>
     auto first = pages_for(swa, indices, lengths, 256);
     auto second = extra ? pages_for(*extra, *extra_indices, *extra_lengths, extra_page_size) : Pages{};
 #ifdef INFINIOPS_HAVE_HYGON_FLASHMLA
+#if defined(INFINIOPS_HYGON_C4_GFX936)
+    if (compact_prefill_) {
+      hygon_flash_mla::run_compact(vendor_arguments(q, sink, out, first, second, workspace_,
+                                    workspace_size_in_bytes_,stream_,parallel_queries_,scale));
+      return;
+    }
+#endif
     if (vendor_) {
 #if defined(INFINI_OPS_ENABLE_HYGON_PROFILING)
       profile.SetVariant(1);
@@ -447,6 +473,9 @@ class Operator<DeepseekV4SparseMla, Device::Type::kHygon>
   bool vendor_{};
 #ifdef INFINIOPS_HAVE_HYGON_FLASHMLA
   bool long_prefill_{};
+#if defined(INFINIOPS_HYGON_C4_GFX936)
+  bool compact_prefill_{};
+#endif
   bool share_prefill_heads_{};
   size_t query_rows_{}, swa_pages_{}, extra_pages_{}, extra_tokens_{};
 
