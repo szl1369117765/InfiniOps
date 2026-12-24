@@ -10,4 +10,20 @@ class FM9GPanelConfig final : public Config {
   }
 };
 
+// Quantizer and GEMM must agree on the private [K/16,16,16] input layout.
+// Use a separate config type so a normal 16-row matrix is never reinterpreted.
+class FM9GInterleavedConfig final : public Config {
+ public:
+  std::unique_ptr<Config> Clone() const override {
+    return std::make_unique<FM9GInterleavedConfig>(*this);
+  }
+};
+// The 1024-wide attention output retains row-major activations. Request its
+// streaming GEMM explicitly, independently of the interleaved layout.
+class FM9GLongOutputConfig final : public Config {
+ public:
+  std::unique_ptr<Config> Clone() const override {
+    return std::make_unique<FM9GLongOutputConfig>(*this);
+  }
+};
 } // namespace infini::ops

@@ -16,7 +16,7 @@ __device__ __forceinline__ float Divide127(float x){
 template<class T> struct alignas(sizeof(T)*4) QuantPack4 { T v[4]; };
 // Retain a fixed-width row in registers; one wave needs no block barriers.
 // Wider cooperative blocks trade fewer values per thread for two barriers.
-template <typename T, int Width, int Threads = 128, bool DirectRatio = true, bool Tree = false>
+template <typename T, int Width, int Threads = 128, bool DirectRatio = true, bool Tree = false, bool Interleaved = false>
 __global__ __launch_bounds__(Threads) void QuantizePackedReplay(const T* input, int8_t* output, float* scales,
                               size_t rows) {
   static_assert(Width % 4 == 0, "Packed row requires groups of four");
@@ -89,8 +89,13 @@ __global__ __launch_bounds__(Threads) void QuantizePackedReplay(const T* input, 
         const int q = __float2int_rn(values[i*4+j] * inverse);
         packed |= static_cast<uint32_t>(static_cast<uint8_t>(min(max(q,-127),127))) << (8*j);
       }
-      if (tid * 4 + i * Threads * 4 < Width)
-        *reinterpret_cast<uint32_t*>(output + row * Width + tid * 4 + i * Threads * 4) = packed;
+      const unsigned col = (tid + i * Threads) * 4;
+      if (col < Width) {
+        // A 16-row tile contains one 16-byte vector per request.
+        const size_t index = Interleaved ? (col / 16) * 256 + row * 16 + col % 16
+                                         : row * Width + col;
+        *reinterpret_cast<uint32_t*>(output + index) = packed;
+      }
     }
     // Blocks may process several rows when the grid is capped.
 

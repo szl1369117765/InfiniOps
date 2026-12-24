@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "base/per_channel_quant_i8.h"
+#include "base/fm9g_panel_config.h"
 #include "native/cuda/hygon/dynamic_int8_quant.cuh"
 #include "quantize_fixed.cuh"
 #include "quant_scale.cuh"
@@ -14,6 +15,9 @@ class Operator<PerChannelQuantI8, Device::Type::kHygon>
     : public PerChannelQuantI8 {
  public:
   using PerChannelQuantI8::PerChannelQuantI8;
+  Operator(const Config& config, Tensor x, Tensor packed, Tensor scale)
+      : PerChannelQuantI8(x, packed, scale),
+        interleaved_(dynamic_cast<const FM9GInterleavedConfig*>(&config) != nullptr) {}
   bool capture_safe() const override { return true; }
   static bool supports(Tensor x, Tensor packed, Tensor scale) {
     return x.device().type() == Device::Type::kHygon &&
@@ -32,6 +36,26 @@ class Operator<PerChannelQuantI8, Device::Type::kHygon>
       throw std::invalid_argument("Unsupported Hygon INT8 quantization");
     if (!x.size(0)) return;
     using namespace hygon_dynamic_int8;
+    if (interleaved_) {
+      if (x.size(0) != 16 || x.dtype() != DataType::kBFloat16 ||
+          (x.size(1) != 8192 && x.size(1) != 3696) ||
+          (reinterpret_cast<uintptr_t>(x.data()) & 7u) ||
+          (reinterpret_cast<uintptr_t>(packed.data()) & 15u))
+        throw std::invalid_argument("Unexpected FM9G tiled activation");
+      auto stream = static_cast<cudaStream_t>(stream_);
+      auto in = static_cast<const __nv_bfloat16*>(x.data());
+      auto out = static_cast<int8_t*>(packed.data());
+      auto factors = static_cast<float*>(scale.data());
+      if (x.size(1) == 8192)
+        QuantizePackedReplay<__nv_bfloat16,8192,512,true,true,true>
+            <<<16,512,0,stream>>>(in,out,factors,16);
+      else
+        QuantizePackedReplay<__nv_bfloat16,3696,256,true,true,true>
+            <<<16,256,0,stream>>>(in,out,factors,16);
+      if (cudaGetLastError() != cudaSuccess)
+        throw std::runtime_error("FM9G activation quantization failed");
+      return;
+    }
     auto launch = [&](auto tag) {
       using T = decltype(tag);
       // Four Qwen3 TP8 rows, reshaped as 16 QKV or 8 output groups per row.
@@ -188,6 +212,8 @@ class Operator<PerChannelQuantI8, Device::Type::kHygon>
     if (cudaGetLastError() != cudaSuccess)
       throw std::runtime_error("Hygon INT8 quantization launch failed");
   }
+ private:
+  bool interleaved_{};
 };
 
 }  // namespace infini::ops

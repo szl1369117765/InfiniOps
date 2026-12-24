@@ -394,7 +394,9 @@ class Operator<I8Gemm, Device::Type::kHygon> : public I8Gemm {
   Operator(const Config& config, Tensor c, const Tensor a, const Tensor as,
            const Tensor b, const Tensor bs, const std::optional<Tensor> bias)
       : I8Gemm(c, a, as, b, bs, bias) {
-    if (dynamic_cast<const FM9GPanelConfig*>(&config)) {
+    fm_interleaved_ = dynamic_cast<const FM9GInterleavedConfig*>(&config) != nullptr;
+    fm_long_output_ = dynamic_cast<const FM9GLongOutputConfig*>(&config) != nullptr;
+    if (fm_interleaved_ || fm_long_output_ || dynamic_cast<const FM9GPanelConfig*>(&config)) {
       cudaDeviceProp prop{};
       if (!supports(c,a,as,b,bs,bias) || !fm_shape(c,a,as,b,bias) ||
           cudaGetDeviceProperties(&prop,c.device().index()) != cudaSuccess ||
@@ -509,6 +511,28 @@ class Operator<I8Gemm, Device::Type::kHygon> : public I8Gemm {
     if (fm_panel_) {
       if (!fm_shape(c,a,as,b,bias))
         throw std::invalid_argument("Changed FM9G panel projection shape");
+      if (fm_interleaved_ || fm_long_output_) {
+        if (a.size(0) != 16 || (fm_long_output_ ? a.size(1) != 1024 : (a.size(1) != 8192 && a.size(1) != 3696)))
+          throw std::invalid_argument("Changed FM9G tiled projection shape");
+        const auto stream = static_cast<cudaStream_t>(stream_);
+        auto launch_tiled = [&](auto k, auto n) {
+          constexpr unsigned K = decltype(k)::value, N = decltype(n)::value;
+          constexpr unsigned S = K==1024 ? 4 : 16;
+          hygon_i8_gemm::FMDecode<K,N,S,true,(S==4 ? 4 : 8),K!=1024,true><<<N / 16,S*64,0,stream>>>(
+              static_cast<__nv_bfloat16*>(c.data()), static_cast<const int8_t*>(a.data()),
+              static_cast<const float*>(as.data()), static_cast<const int8_t*>(b.data()),
+              static_cast<const float*>(bs.data()),
+              bias ? static_cast<const __nv_bfloat16*>(bias->data()) : nullptr, 16);
+        };
+        using K8192 = std::integral_constant<unsigned,8192>;
+        if (fm_long_output_) launch_tiled(std::integral_constant<unsigned,1024>{}, K8192{});
+        else if (a.size(1) == 3696) launch_tiled(std::integral_constant<unsigned,3696>{}, K8192{});
+        else if (c.size(1) == 7392) launch_tiled(K8192{}, std::integral_constant<unsigned,7392>{});
+        else launch_tiled(K8192{}, std::integral_constant<unsigned,3072>{});
+        if (cudaGetLastError() != cudaSuccess)
+          throw std::runtime_error("FM9G tiled projection failed");
+        return;
+      }
       auto launch = [&](auto k, auto n, auto split) {
         constexpr unsigned K = decltype(k)::value, N = decltype(n)::value,
                            S = decltype(split)::value;
@@ -998,6 +1022,8 @@ class Operator<I8Gemm, Device::Type::kHygon> : public I8Gemm {
   }
   bool qwen_panel_{};
   bool fm_panel_{};
+  bool fm_interleaved_{};
+  bool fm_long_output_{};
   bool fm9g_decode_{};
   bool qwen3_projection_{};
   static constexpr int kPrefillMinRows = 64;
